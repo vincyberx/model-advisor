@@ -585,22 +585,63 @@ export function effortOn(model: string, level: number): Effort {
   return EFFORT_ON_MODEL[fam][level] ?? TOP_EFFORT[fam]
 }
 
-// Claude Code's config folder (CLAUDE_CONFIG_DIR, or ~/.claude), read once per load.
+// Claude Code's config folder: CLAUDE_CONFIG_DIR, else .claude in the home folder (HOME, on
+// Windows USERPROFILE), else the folder the plugin is installed under, cut at .claude with
+// either separator. Paths under it take the separator of the system they are on.
+export function configFolder(from: { set?: string; home?: string; root: string; isWindows: boolean }): {
+  dir: string
+  separator: '/' | '\\'
+} {
+  const windowsPath = (path: string) => /^[A-Za-z]:[\\/]|^\\\\/.test(path)
+  const set = from.set?.trim()
+  if (set) {
+    return { dir: set, separator: from.isWindows || windowsPath(set) ? '\\' : '/' }
+  }
+  const root = from.root
+  const cut = root.search(/[\\/]\.claude[\\/]/)
+  const home = from.home?.trim() || (cut < 0 ? root : root.slice(0, cut))
+  const separator = from.isWindows || windowsPath(home) ? '\\' : '/'
+
+  return { dir: `${home.replace(/[\\/]+$/, '')}${separator}.claude`, separator }
+}
+
+// Read once per load, with no command run: Windows has no `sh` to ask.
 let configDir: string | null = null
+let separator: '/' | '\\' = '/'
+let isWindows = false
 
 async function claudeDir($: EngineInterface): Promise<string> {
   if (configDir === null) {
-    let dir = ''
     try {
-      const r = await $.process.run(['sh', '-c', 'printf %s "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"'])
-      dir = r.stdout.trim()
+      isWindows = (await $.session.info()).platform === 'windows'
     } catch {
-      // Falls back to the folder the plugin is installed under.
+      // Not told: the paths below say which separator to use.
     }
-    configDir = dir || `${$.plugin.root.split('/.claude/')[0] ?? ''}/.claude`
+    // $.env.get takes its name as a literal, so each variable is spelled out.
+    const variable = async (get: () => Promise<string | undefined>) => {
+      try {
+        return (await get()) ?? ''
+      } catch {
+        return ''
+      }
+    }
+    const set = await variable(() => $.env.get('CLAUDE_CONFIG_DIR'))
+    let home = ''
+    if (!set.trim()) {
+      const profile = isWindows ? await variable(() => $.env.get('USERPROFILE')) : ''
+      home = profile.trim() ? profile : await variable(() => $.env.get('HOME'))
+    }
+    const folder = configFolder({ set, home, root: $.plugin.root, isWindows })
+    configDir = folder.dir
+    separator = folder.separator
   }
 
   return configDir
+}
+
+// A path under the config folder, with the separator of the system it is on.
+async function inClaudeDir($: EngineInterface, ...parts: string[]): Promise<string> {
+  return [await claudeDir($), ...parts].join(separator)
 }
 
 // The /mods panel turns the mod off in every chat by writing "model-advisor": false
@@ -615,7 +656,7 @@ async function offInMods($: EngineInterface): Promise<boolean> {
   }
   readAt = now
   try {
-    const path = `${await claudeDir($)}/mods/switches.json`
+    const path = await inClaudeDir($, 'mods', 'switches.json')
     const json = (await $.fs.exists(path)) ? (JSON.parse(String(await $.fs.read(path))) as Record<string, unknown>) : {}
     offInModsCached = json['model-advisor'] === false
   } catch {
@@ -758,12 +799,20 @@ async function record(
   },
 ) {
   try {
-    const folder = `${await claudeDir($)}/mods/model-advisor`
+    const folder = await inClaudeDir($, 'mods', 'model-advisor')
     if (!folderReady) {
-      await $.process.run(['mkdir', '-p', folder])
+      // $.fs.write makes the folders a file needs, and Windows has no `mkdir -p` to run
+      // without a shell: there the write alone makes the folder. Elsewhere mkdir runs as before.
+      if (!isWindows) {
+        try {
+          await $.process.run(['mkdir', '-p', folder])
+        } catch {
+          // mkdir could not start: the write below still makes the folder.
+        }
+      }
       folderReady = true
     }
-    const path = `${folder}/${await $.session.id()}.jsonl`
+    const path = `${folder}${separator}${await $.session.id()}.jsonl`
     const before = (await $.fs.exists(path)) ? String(await $.fs.read(path)) : ''
     const line = {
       time: new Date(await $.clock.now()).toISOString(),
@@ -820,7 +869,7 @@ export const register: Register = (on, options) => {
     }
     const c = await read($, choice)
     const state = (await offInMods($)) ? 'mods' : (await read($, disabled)) ? 'off' : 'on'
-    const log = `${await claudeDir($)}/mods/model-advisor/${await $.session.id()}.jsonl`
+    const log = await inClaudeDir($, 'mods', 'model-advisor', `${await $.session.id()}.jsonl`)
 
     return { text: t.state(state, c ? c.name : null, log) }
   })

@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { LEVELS, SCALE, effortOn, isConfirmation, isItalian, parseAdvice, propose } from './register'
+import { LEVELS, SCALE, configFolder, effortOn, isConfirmation, isItalian, parseAdvice, propose } from './register'
 
 const OPUS_XHIGH = { model: 'claude-opus-5-5', effort: 'xhigh' } as const
 
@@ -19,6 +19,11 @@ type Options = {
   correction?: boolean
   // The transcript, when a test needs its own.
   messages?: object[]
+  // The system the engine runs on, and the variables it finds there.
+  platform?: 'macos' | 'windows' | 'wsl' | 'linux'
+  env?: Record<string, string>
+  // No command can start, as `sh` and `mkdir -p` on Windows.
+  noCommands?: boolean
 }
 
 // Nothing sits below the mod: these hooks play the engine.
@@ -36,6 +41,8 @@ function engine(on: On, options: Options) {
     subagentModel: undefined as string | undefined,
     lines: [] as string[],
     written: [] as string[],
+    looked: [] as string[],
+    ran: [] as string[][],
     status: undefined as string | undefined,
   }
   on('session.surfaces', () => ({ value: (options.surfaces ?? ['desktop']) as never }))
@@ -43,6 +50,7 @@ function engine(on: On, options: Options) {
   on('clock.now', () => ({ value: 0 }))
   on('fs.exists', (_, e: any) => {
     const path = String(e.path ?? e)
+    seen.looked.push(path)
     return { value: path.endsWith('.jsonl') ? seen.log !== '' : path.endsWith('switches.json') && !!options.switches }
   })
   on('fs.read', (_, e: any) => ({
@@ -53,7 +61,13 @@ function engine(on: On, options: Options) {
     if (String(e.path).endsWith('.jsonl')) seen.log = e.text
     return { value: undefined }
   })
-  on('process.run', () => ({ value: { code: 0, stdout: '/home/test/.claude', stderr: '' } as never }))
+  on('process.run', (_, e: any) => {
+    seen.ran.push([...e.argv])
+    if (options.noCommands) throw new Error(`spawn ${e.argv[0]} ENOENT`)
+    return { value: { exitCode: 0, stdout: '', stderr: '' } as never }
+  })
+  on('session.info', () => ({ value: { platform: options.platform ?? 'macos' } as never }))
+  on('env.get', (_, e: any) => ({ value: (options.env ?? { HOME: '/home/test' })[String(e.name)] }))
   on('config.list', () => ({
     value: (options.language ? [{ key: 'language', label: 'Language', kind: 'text', value: options.language }] : []) as never,
   }))
@@ -432,6 +446,77 @@ test('the log lives in the Claude Code config folder', async ($, on) => {
 
   await request($, "update the notes with today's changes and push")
   expect(seen.written).toContain('/home/test/.claude/mods/model-advisor/test-session.jsonl')
+  // Its folder is made as before, and no shell is asked where the config folder is.
+  expect(seen.ran).toEqual([['mkdir', '-p', '/home/test/.claude/mods/model-advisor']])
+})
+
+test('CLAUDE_CONFIG_DIR, when set, is the config folder', async ($, on) => {
+  const seen = engine(on, { level: 3, turns: 0, env: { HOME: '/home/test', CLAUDE_CONFIG_DIR: '/srv/claude' } })
+
+  await request($, "update the notes with today's changes and push")
+  expect(seen.looked).toContain('/srv/claude/mods/switches.json')
+  expect(seen.written).toContain('/srv/claude/mods/model-advisor/test-session.jsonl')
+})
+
+const WINDOWS = { platform: 'windows', noCommands: true, env: { USERPROFILE: 'C:\\Users\\Anna' } } as const
+
+// The tests run on the author's system, whose engine takes a path starting with a drive
+// letter for a relative one and puts its own working folder before it: cut that off, so
+// the path is the one the mod asked for.
+const asked = (paths: string[]) => paths.map(p => p.slice(Math.max(0, p.search(/[A-Za-z]:\\/))))
+
+test('on Windows the log is written under the user profile, with no command run', async ($, on) => {
+  const seen = engine(on, { ...WINDOWS, level: 3, turns: 0 })
+
+  await request($, "update the notes with today's changes and push")
+  expect(asked(seen.written)).toEqual(['C:\\Users\\Anna\\.claude\\mods\\model-advisor\\test-session.jsonl'])
+  expect(JSON.parse(seen.log.trim())).toMatchObject({ kind: 'request', level: 3 })
+  expect(seen.ran).toEqual([])
+})
+
+test('on Windows the /mods switch is read and turns the mod off', async ($, on) => {
+  const seen = engine(on, { ...WINDOWS, level: 2, switches: { 'model-advisor': false } })
+
+  await request($, 'commit and push')
+  await step($, 't1')
+  expect(asked(seen.looked)).toContain('C:\\Users\\Anna\\.claude\\mods\\switches.json')
+  expect(seen.assessments).toBe(0)
+  expect(seen.questions.length).toBe(0)
+})
+
+test('on Windows CLAUDE_CONFIG_DIR wins over the user profile', async ($, on) => {
+  const seen = engine(on, { ...WINDOWS, level: 3, turns: 0, env: { ...WINDOWS.env, CLAUDE_CONFIG_DIR: 'D:\\claude' } })
+
+  await request($, "update the notes with today's changes and push")
+  expect(asked(seen.written)).toEqual(['D:\\claude\\mods\\model-advisor\\test-session.jsonl'])
+})
+
+test('on Windows HOME stands in for a missing user profile', async ($, on) => {
+  const seen = engine(on, { ...WINDOWS, level: 3, turns: 0, env: { HOME: 'C:\\Users\\Anna' } })
+
+  await request($, "update the notes with today's changes and push")
+  expect(asked(seen.written)).toEqual(['C:\\Users\\Anna\\.claude\\mods\\model-advisor\\test-session.jsonl'])
+})
+
+test('where mkdir cannot start the log is written all the same', async ($, on) => {
+  const seen = engine(on, { level: 3, turns: 0, noCommands: true })
+
+  await request($, "update the notes with today's changes and push")
+  expect(seen.written).toContain('/home/test/.claude/mods/model-advisor/test-session.jsonl')
+})
+
+test('with no variable to go by, the config folder is the one the plugin is installed under', () => {
+  const windows = 'C:\\Users\\Anna\\.claude\\plugins\\cache\\model-advisor\\model-advisor\\0.3.1'
+  expect(configFolder({ root: windows, isWindows: true })).toEqual({ dir: 'C:\\Users\\Anna\\.claude', separator: '\\' })
+  // Not told the system: the path itself says it is a Windows one.
+  expect(configFolder({ root: windows, isWindows: false })).toEqual({ dir: 'C:\\Users\\Anna\\.claude', separator: '\\' })
+  expect(configFolder({ root: 'C:/Users/Anna/.claude/plugins/cache/model-advisor', isWindows: true }).dir).toBe('C:/Users/Anna\\.claude')
+  expect(configFolder({ root: '/home/test/.claude/plugins/cache/model-advisor/0.3.1', isWindows: false })).toEqual({
+    dir: '/home/test/.claude',
+    separator: '/',
+  })
+  expect(configFolder({ set: ' ', home: '/home/test/', root: '/elsewhere', isWindows: false }).dir).toBe('/home/test/.claude')
+  expect(configFolder({ set: '/srv/claude', home: '/home/test', root: '/elsewhere', isWindows: false }).dir).toBe('/srv/claude')
 })
 
 test('the classifier sees the end of the previous reply', async ($, on) => {

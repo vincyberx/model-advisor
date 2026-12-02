@@ -61,6 +61,8 @@ Choosing a model with `/model` or an effort with `/effort` always wins: the mod 
 
 Each decision is a line in `~/.claude/mods/model-advisor/<session id>.jsonl` (or under `$CLAUDE_CONFIG_DIR` if you set it), with the time, the folder, the first 160 characters of the request, the profile, the reason and what happened.
 
+On Windows, outside WSL, the file is `%USERPROFILE%\.claude\mods\model-advisor\<session id>.jsonl`.
+
 Two kinds of line say the level may have been too little: a `session` line when you set the model or effort yourself over the mod's choice (`raised`, `lowered` or `changed`), and a `corrects` field on a request that says the work just done was wrong or has to be redone, holding the level that work ran on.
 
 ## Options
@@ -90,6 +92,7 @@ The log's field names and outcomes are in English in both languages; the reason 
 - **Two languages.** The mod speaks English and Italian. Requests can be in any language, but the questions it asks are in one of those two.
 - **Confirmations are recognised from a word list**: English and Italian, plus a few common Spanish, French and German words. A confirmation in another language is assessed like any request, which costs one classifier call and changes nothing else.
 - **The `/mods` switch is read from `~/.claude/mods/switches.json`**, which is how the `/mods` panel stores it today. That file isn't a documented interface.
+- **Windows.** From 0.3.1 the mod finds the config folder, reads the `/mods` switch and writes the log on Windows without WSL, with no Unix command run. That is covered by tests that play a Windows engine; the author has not run it on a Windows PC.
 - **Logs are never deleted.** One small file per session accumulates in the log folder. They hold the start of each request and the working folder, so delete them if that matters to you.
 
 ## Development
